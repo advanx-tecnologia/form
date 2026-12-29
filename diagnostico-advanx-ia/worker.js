@@ -9,11 +9,14 @@ const telefone=v=>{let d=texto(v).split('@')[0].replace(/\D/g,'');if(d.length===
 const handle=v=>/^[a-z0-9._]{1,30}$/.test(texto(v))?texto(v):null;
 const foto=v=>typeof v==='string'&&/^https:\/\//.test(v)?v:'';
 async function ler(req){if(Number(req.headers.get('content-length')||0)>20000)throw new Error('payload');const raw=await req.text();if(raw.length>20000)throw new Error('payload');return JSON.parse(raw)}
+const BANCO_OFICIAL='https://cs.advanx.com.br/leads/formulario',UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 async function requisitar(url,options,ms=15000){const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),ms);try{return await fetch(url,{...options,signal:ctrl.signal})}finally{clearTimeout(timer)}}
 async function perfil(req,env){const b=await ler(req),h=handle(b.instagram);if(!h)return erro('instagram_invalido');
   const url='https://api.apify.com/v2/acts/apify~instagram-profile-scraper/run-sync-get-dataset-items?timeout=80';
-  const r=await requisitar(url,{method:'POST',headers:{Authorization:'Bearer '+env.APIFY_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({usernames:[h]})},85000);
-  if(!r.ok)return erro('apify_indisponivel',502);
+  // T172: APIFY_API_KEY primeiro, depois a lista APIFY_API_KEYS (vírgula); token inválido, sem crédito ou em limite passa ao próximo.
+  const tokens=[...new Set([env.APIFY_API_KEY,...String(env.APIFY_API_KEYS||'').split(',')].map(s=>texto(s)).filter(Boolean))];
+  let r=null;for(const t of tokens){r=await requisitar(url,{method:'POST',headers:{Authorization:'Bearer '+t,'Content-Type':'application/json'},body:JSON.stringify({usernames:[h]})},85000);if(![401,402,403,429].includes(r.status))break}
+  if(!r||!r.ok)return erro('apify_indisponivel',502);
   const rows=await r.json(),p=Array.isArray(rows)?rows.find(x=>texto(x.username).toLowerCase()===h):null;
   if(!p)return erro('perfil_nao_encontrado',404);
   const posts=(p.latestPosts||[]).slice(0,3).map(x=>({thumb:foto(x.displayUrl||x.thumbnailUrl),legenda:texto(x.caption).slice(0,1200),curtidas:Number(x.likesCount)||0,comentarios:Number(x.commentsCount)||0}));
@@ -36,8 +39,15 @@ async function lead(req,env,ctx){const b=await ler(req),a=b.respostas||{},id=tex
   if(!/^[a-zA-Z0-9-]{16,60}$/.test(id)||nome.length<2||!t||!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)||!['sim','nao'].includes(a.perfil)||(a.perfil==='sim'&&!ig))return erro('lead_invalido');
   const respostas={advogado:a.perfil,dificuldades:Array.isArray(a.dores)?a.dores.filter(x=>typeof x==='string').slice(0,5):[],nota:Number.isInteger(a.nota)?a.nota:null,meta:texto(a.meta),investimento:texto(a.investimento),trabalho:texto(a.trabalho),intuito:texto(a.intuito)};
   // Grava no banco (edge function receber-lead) e no CRM ao mesmo tempo; responde quando o primeiro confirmar e o outro segue por trás.
-  const banco=requisitar(env.LEAD_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({formulario:'Diagnóstico Advanx IA',nome,telefone:t,email,instagram:ig||null,nicho:a.perfil==='sim'?'Jurídico':'Não advogado',submission_id:id,utm_source:texto(utm.utm_source).slice(0,150)||null,utm_medium:texto(utm.utm_medium).slice(0,150)||null,utm_campaign:texto(utm.utm_campaign).slice(0,150)||null,utm_content:texto(utm.utm_content).slice(0,150)||null,utm_term:texto(utm.utm_term).slice(0,150)||null,fbclid:texto(utm.fbclid).slice(0,250)||null,gclid:texto(utm.gclid).slice(0,250)||null,respostas:{...respostas,trabalho:respostas.trabalho||null,intuito:respostas.intuito||null}})},10000)
-    .then(async r=>{let j={};try{j=await r.json()}catch{}if(!r.ok||j.ok!==true||!j.contato_id)throw new Error('banco_'+r.status+(j.erro?'_'+String(j.erro).slice(0,30):''));return j.contato_id});
+  // 22/12: banco oficial (cs.advanx.com.br, motor-pg) primeiro; env.LEAD_ENDPOINT (edge antiga) fica de reserva. Mesmo corpo e submission_id: não duplica.
+  // Rede, tempo, 429 ou 5xx no oficial: reserva. 400/413 = dado recusado, não repete. Id sem UUID ("pg-N", gestão atrasado): a agenda exige UUID, então pede à reserva.
+  // E6-b: origem do anúncio no topo do corpo; sem valor = sem chave.
+  const anuncio={};for(const [k,max] of [['campaign_id',30],['adset_id',30],['ad_id',30],['placement',60],['fbp',80],['pagina_url',2000]]){const v=utm[k];if(typeof v==='string'&&v.trim()&&v.length<=max)anuncio[k]=v.trim()}
+  const corpoBanco=JSON.stringify({formulario:'Diagnóstico Advanx IA',nome,telefone:t,email,instagram:ig||null,nicho:a.perfil==='sim'?'Jurídico':'Não advogado',submission_id:id,utm_source:texto(utm.utm_source).slice(0,150)||null,utm_medium:texto(utm.utm_medium).slice(0,150)||null,utm_campaign:texto(utm.utm_campaign).slice(0,150)||null,utm_content:texto(utm.utm_content).slice(0,150)||null,utm_term:texto(utm.utm_term).slice(0,150)||null,fbclid:texto(utm.fbclid).slice(0,250)||null,gclid:texto(utm.gclid).slice(0,250)||null,...anuncio,respostas:{...respostas,trabalho:respostas.trabalho||null,intuito:respostas.intuito||null}});
+  const gravar=(url,ms)=>requisitar(url,{method:'POST',headers:{'Content-Type':'application/json'},body:corpoBanco},ms)
+    .then(async r=>{let j={};try{j=await r.json()}catch{}if(!r.ok||j.ok!==true||!j.contato_id)throw Object.assign(new Error('banco_'+r.status+(j.erro?'_'+String(j.erro).slice(0,30):'')),{status:r.status});return j.contato_id});
+  const reserva=()=>gravar(env.LEAD_ENDPOINT,10000);
+  const banco=gravar(BANCO_OFICIAL,6000).then(cid=>UUID.test(cid)?cid:reserva().catch(()=>cid),e=>e.status===400||e.status===413?Promise.reject(e):reserva());
   // O webhook mapeia apenas campos escalares de primeiro nível. external_id deduplica o envio.
   const rotulos={
     tempo:'Falta de tempo',tecnologia:'Falta de aptidão com tecnologia',recursos:'Falta de recursos financeiros',
@@ -49,6 +59,8 @@ async function lead(req,env,ctx){const b=await ler(req),a=b.respostas||{},id=tex
   };
   const crmBody={nome,telefone:t,email,external_id:id,origem:'Diagnóstico Advanx IA'};
   if(ig)crmBody.ig='@'+ig;
+  // T192: as 5 UTMs viram campos do lead (a entrada tem campos com essas chaves).
+  for(const k of ['utm_source','utm_medium','utm_campaign','utm_content','utm_term']){const v=texto(utm[k]).slice(0,150);if(v)crmBody[k]=v}
   if(respostas.dificuldades.length)crmBody.trava=respostas.dificuldades.map(x=>rotulos[x]||x).join('; ');
   if(respostas.nota!==null)crmBody.nota=String(respostas.nota);
   if(respostas.meta)crmBody.contratos=rotulos[respostas.meta]||respostas.meta;
@@ -64,6 +76,7 @@ async function lead(req,env,ctx){const b=await ler(req),a=b.respostas||{},id=tex
   return json({ok:true,lead_id:cid||id,contato_id:cid||null});
 }
 export default {async fetch(req,env,ctx){const u=new URL(req.url);if(u.hostname!=='form.advanx.com.br'&&!env.LOCAL_TEST)return erro('host_invalido',403);
+  if(u.pathname===PREFIX&&(req.method==='GET'||req.method==='HEAD'))return Response.redirect(u.origin+PREFIX+'/'+u.search,301); // sem barra caía na origem (503), 15/12
   if(u.pathname===PREFIX+'/'&&req.method==='GET'){
     if(!/^[a-f0-9]{40}$/.test(env.SOURCE_SHA||''))return erro('fonte_nao_configurada',503);
     const r=await requisitar('https://raw.githubusercontent.com/advanx-tecnologia/form/'+env.SOURCE_SHA+'/diagnostico-advanx-ia/index.html',{},10000);
